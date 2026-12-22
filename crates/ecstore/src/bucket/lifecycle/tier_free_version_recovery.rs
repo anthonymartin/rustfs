@@ -33,6 +33,14 @@ use rustfs_filemeta::FileInfo;
 
 pub const DEFAULT_FREE_VERSION_RECOVERY_LIMIT: usize = 1_000;
 const DEFAULT_FREE_VERSION_RECOVERY_SCAN_LIMIT: usize = 10_000;
+const RETRY_FREE_VERSION_RECOVERY_SCAN_LIMIT: usize = 2_500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryScan {
+    Normal,
+    AfterTimeout,
+}
+
 const BACKGROUND_WALKDIR_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(not(test))]
 const BACKGROUND_WALK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -140,12 +148,21 @@ pub async fn recover_tier_free_versions(
     bucket_marker: Option<String>,
     object_marker: Option<String>,
 ) -> Result<FreeVersionRecoveryStats> {
-    recover_tier_free_versions_with_cancel(api, limit, bucket_marker, object_marker, CancellationToken::new()).await
+    recover_tier_free_versions_with_cancel(
+        api,
+        limit,
+        RecoveryScan::Normal,
+        bucket_marker,
+        object_marker,
+        CancellationToken::new(),
+    )
+    .await
 }
 
 pub(super) async fn recover_tier_free_versions_with_cancel(
     api: Arc<ECStore>,
     limit: usize,
+    scan: RecoveryScan,
     bucket_marker: Option<String>,
     object_marker: Option<String>,
     cancel_token: CancellationToken,
@@ -154,7 +171,8 @@ pub(super) async fn recover_tier_free_versions_with_cancel(
         return Err(std::io::Error::other("free-version recovery limit must be greater than zero").into());
     }
 
-    let page = list_tier_free_versions(api, limit, bucket_marker.clone(), object_marker.clone(), cancel_token.clone()).await?;
+    let page =
+        list_tier_free_versions(api, limit, scan, bucket_marker.clone(), object_marker.clone(), cancel_token.clone()).await?;
     let mut stats = FreeVersionRecoveryStats {
         scanned: 0,
         enqueued: 0,
@@ -255,6 +273,7 @@ impl RetryCursor {
 pub(super) async fn list_tier_free_versions(
     api: Arc<ECStore>,
     limit: usize,
+    scan: RecoveryScan,
     bucket_marker: Option<String>,
     object_marker: Option<String>,
     cancel_token: CancellationToken,
@@ -294,7 +313,7 @@ pub(super) async fn list_tier_free_versions(
     };
     let mut bucket_seen = bucket_marker.is_none();
     let mut truncated_after: Option<RecoveryCursor> = None;
-    let walk_scan_limit = recovery_walk_scan_limit(limit);
+    let walk_scan_limit = recovery_walk_scan_limit(limit, scan);
 
     for bucket in buckets {
         if cancel_token.is_cancelled() {
@@ -517,8 +536,12 @@ pub(super) async fn list_tier_free_versions(
     Ok(page)
 }
 
-fn recovery_walk_scan_limit(limit: usize) -> usize {
-    DEFAULT_FREE_VERSION_RECOVERY_SCAN_LIMIT.max(limit.saturating_add(1))
+fn recovery_walk_scan_limit(limit: usize, scan: RecoveryScan) -> usize {
+    let budget = match scan {
+        RecoveryScan::Normal => DEFAULT_FREE_VERSION_RECOVERY_SCAN_LIMIT,
+        RecoveryScan::AfterTimeout => RETRY_FREE_VERSION_RECOVERY_SCAN_LIMIT,
+    };
+    budget.max(limit.saturating_add(1))
 }
 
 fn record_scanned_object(last_seen_object: &mut Option<String>, scanned_objects: &mut usize, object: &str) {
@@ -688,11 +711,20 @@ mod tests {
 
     #[test]
     fn recovery_scan_limit_is_independent_from_enqueue_limit() {
-        assert_eq!(recovery_walk_scan_limit(1), DEFAULT_FREE_VERSION_RECOVERY_SCAN_LIMIT);
         assert_eq!(
-            recovery_walk_scan_limit(DEFAULT_FREE_VERSION_RECOVERY_SCAN_LIMIT),
+            recovery_walk_scan_limit(1, RecoveryScan::Normal),
+            DEFAULT_FREE_VERSION_RECOVERY_SCAN_LIMIT
+        );
+        assert_eq!(
+            recovery_walk_scan_limit(DEFAULT_FREE_VERSION_RECOVERY_SCAN_LIMIT, RecoveryScan::Normal),
             DEFAULT_FREE_VERSION_RECOVERY_SCAN_LIMIT + 1
         );
+        assert_eq!(
+            recovery_walk_scan_limit(DEFAULT_FREE_VERSION_RECOVERY_LIMIT, RecoveryScan::AfterTimeout),
+            2_500
+        );
+        assert_eq!(recovery_walk_scan_limit(2_500, RecoveryScan::AfterTimeout), 2_501);
+        assert_eq!(recovery_walk_scan_limit(usize::MAX, RecoveryScan::AfterTimeout), usize::MAX);
     }
 
     #[test]

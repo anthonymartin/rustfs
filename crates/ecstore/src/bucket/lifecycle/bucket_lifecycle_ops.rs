@@ -28,7 +28,7 @@ use crate::bucket::lifecycle::replication_sink::{
 };
 use crate::bucket::lifecycle::tier_delete_journal::{process_tier_delete_journal_entry, run_tier_delete_journal_recovery_loop};
 use crate::bucket::lifecycle::tier_free_version_recovery::{
-    DEFAULT_FREE_VERSION_RECOVERY_LIMIT, FreeVersionRecoveryStats, recover_tier_free_versions_with_cancel,
+    DEFAULT_FREE_VERSION_RECOVERY_LIMIT, FreeVersionRecoveryStats, RecoveryScan, recover_tier_free_versions_with_cancel,
 };
 use crate::bucket::lifecycle::tier_last_day_stats::{DailyAllTierStats, LastDayTierStats};
 use crate::bucket::lifecycle::tier_sweeper::{Jentry, delete_object_from_remote_tier_idempotent_with_manager_and_identity};
@@ -1552,12 +1552,13 @@ fn spawn_tier_free_version_recovery_once(api: Arc<ECStore>, started: &OnceLock<(
             cancel_token,
             expiry_state,
             jitter_tier_free_version_recovery_delay,
-            move |bucket_marker, object_marker, recovery_cancel| {
+            move |bucket_marker, object_marker, scan, recovery_cancel| {
                 let api = Arc::clone(&api);
                 async move {
                     recover_tier_free_versions_with_cancel(
                         api,
                         DEFAULT_FREE_VERSION_RECOVERY_LIMIT,
+                        scan,
                         bucket_marker,
                         object_marker,
                         recovery_cancel,
@@ -1576,11 +1577,12 @@ async fn run_tier_free_version_recovery_loop<F, Fut>(
     jitter_delay: fn(StdDuration) -> StdDuration,
     mut recover: F,
 ) where
-    F: FnMut(Option<String>, Option<String>, CancellationToken) -> Fut,
+    F: FnMut(Option<String>, Option<String>, RecoveryScan, CancellationToken) -> Fut,
     Fut: Future<Output = crate::error::Result<FreeVersionRecoveryStats>>,
 {
     let recovery_notify = Arc::clone(&expiry_state.read().await.recovery_notify);
     let mut schedule = TierFreeVersionRecoverySchedule::default();
+    let mut scan = RecoveryScan::Normal;
 
     loop {
         if !wait_for_tier_free_version_recovery(&cancel_token, recovery_notify.as_ref(), &mut schedule, jitter_delay).await {
@@ -1589,13 +1591,25 @@ async fn run_tier_free_version_recovery_loop<F, Fut>(
 
         let started_at = tokio::time::Instant::now();
         let recovery_cancel = cancel_token.child_token();
-        let recovery_result =
-            recover(schedule.bucket_marker.clone(), schedule.object_marker.clone(), recovery_cancel.clone()).await;
+        let recovery_result = recover(
+            schedule.bucket_marker.clone(),
+            schedule.object_marker.clone(),
+            scan,
+            recovery_cancel.clone(),
+        )
+        .await;
         recovery_cancel.cancel();
         if cancel_token.is_cancelled() {
             return;
         }
 
+        // Keep the existing cursor and retry cadence. Only the next scheduled
+        // page shrinks, and only for a typed storage timeout.
+        scan = if matches!(recovery_result, Err(Error::Timeout)) {
+            RecoveryScan::AfterTimeout
+        } else {
+            RecoveryScan::Normal
+        };
         match recovery_result {
             Ok(stats) => {
                 let elapsed = started_at.elapsed();
@@ -3481,8 +3495,8 @@ mod tests {
     };
     use crate::bucket::lifecycle::runtime_boundary as runtime_sources;
     use crate::bucket::lifecycle::tier_free_version_recovery::{
-        FreeVersionRecoveryStats, RecoveryWalkTestAction, list_tier_free_versions, recover_tier_free_versions_with_cancel,
-        set_recovery_bucket_list_wait_hook, set_recovery_walk_test_hook,
+        FreeVersionRecoveryStats, RecoveryScan, RecoveryWalkTestAction, list_tier_free_versions,
+        recover_tier_free_versions_with_cancel, set_recovery_bucket_list_wait_hook, set_recovery_walk_test_hook,
     };
     use crate::bucket::lifecycle::tier_sweeper::Jentry;
     use crate::bucket::metadata::BUCKET_LIFECYCLE_CONFIG;
@@ -3738,7 +3752,7 @@ mod tests {
         let recorded_call_times = Arc::clone(&call_times);
         let loop_cancel = cancel.clone();
         let worker = tokio::spawn(async move {
-            run_tier_free_version_recovery_loop(loop_cancel, state, std::convert::identity, move |_, _, _| {
+            run_tier_free_version_recovery_loop(loop_cancel, state, std::convert::identity, move |_, _, _, _| {
                 recorded_call_times
                     .lock()
                     .expect("recovery call times lock should not be poisoned")
@@ -3812,7 +3826,7 @@ mod tests {
         let loop_cancel = cancel.clone();
         let recovery_cancel = cancel.clone();
         let worker = tokio::spawn(async move {
-            run_tier_free_version_recovery_loop(loop_cancel, state, counting_recovery_delay, move |_, _, _| {
+            run_tier_free_version_recovery_loop(loop_cancel, state, counting_recovery_delay, move |_, _, _, _| {
                 recorded_call_times
                     .lock()
                     .expect("recovery call times lock should not be poisoned")
@@ -3876,7 +3890,7 @@ mod tests {
         let recorded_call_index = Arc::clone(&call_index);
         let loop_cancel = cancel.clone();
         let worker = tokio::spawn(async move {
-            run_tier_free_version_recovery_loop(loop_cancel, state, std::convert::identity, move |_, _, _| {
+            run_tier_free_version_recovery_loop(loop_cancel, state, std::convert::identity, move |_, _, _, _| {
                 let index = recorded_call_index.fetch_add(1, Ordering::SeqCst);
                 async move {
                     if index == 2 {
@@ -3916,16 +3930,18 @@ mod tests {
         let recorded_call_index = Arc::clone(&call_index);
         let loop_cancel = cancel.clone();
         let worker = tokio::spawn(async move {
-            run_tier_free_version_recovery_loop(loop_cancel, state, std::convert::identity, move |bucket, object, _| {
+            run_tier_free_version_recovery_loop(loop_cancel, state, std::convert::identity, move |bucket, object, scan, _| {
                 recorded_calls
                     .lock()
                     .expect("recovery call log lock should not be poisoned")
-                    .push((bucket, object));
+                    .push((bucket, object, scan));
                 let index = recorded_call_index.fetch_add(1, Ordering::SeqCst);
                 async move {
                     match index {
                         0 => Ok(free_version_recovery_stats(0, 0, true)),
                         1 => Err(std::io::Error::other("injected recovery failure").into()),
+                        2 | 3 => Err(crate::error::Error::Timeout),
+                        4 => Ok(free_version_recovery_stats(0, 0, true)),
                         _ => Ok(free_version_recovery_stats(0, 0, false)),
                     }
                 }
@@ -3933,14 +3949,13 @@ mod tests {
             .await;
         });
 
-        tokio::task::yield_now().await;
-        assert_eq!(call_index.load(Ordering::SeqCst), 1);
-        tokio::time::advance(TIER_FREE_VERSION_RECOVERY_BASE_INTERVAL).await;
-        tokio::task::yield_now().await;
-        assert_eq!(call_index.load(Ordering::SeqCst), 2);
-        tokio::time::advance(TIER_FREE_VERSION_RECOVERY_BASE_INTERVAL).await;
-        tokio::task::yield_now().await;
-        assert_eq!(call_index.load(Ordering::SeqCst), 3);
+        for expected in 1..=6 {
+            if expected > 1 {
+                tokio::time::advance(TIER_FREE_VERSION_RECOVERY_BASE_INTERVAL).await;
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(call_index.load(Ordering::SeqCst), expected);
+        }
 
         cancel.cancel();
         worker.await.expect("recovery loop should stop after cancellation");
@@ -3950,9 +3965,12 @@ mod tests {
                 .expect("recovery call log lock should not be poisoned")
                 .as_slice(),
             &[
-                (None, None),
-                (Some("bucket".to_string()), Some("object".to_string())),
-                (Some("bucket".to_string()), Some("object".to_string())),
+                (None, None, RecoveryScan::Normal),
+                (Some("bucket".to_string()), Some("object".to_string()), RecoveryScan::Normal),
+                (Some("bucket".to_string()), Some("object".to_string()), RecoveryScan::Normal),
+                (Some("bucket".to_string()), Some("object".to_string()), RecoveryScan::AfterTimeout),
+                (Some("bucket".to_string()), Some("object".to_string()), RecoveryScan::AfterTimeout),
+                (Some("bucket".to_string()), Some("object".to_string()), RecoveryScan::Normal),
             ]
         );
     }
@@ -3965,7 +3983,7 @@ mod tests {
         let mut started_tx = Some(started_tx);
         let loop_cancel = cancel.clone();
         let worker = tokio::spawn(async move {
-            run_tier_free_version_recovery_loop(loop_cancel, state, std::convert::identity, move |_, _, recovery_cancel| {
+            run_tier_free_version_recovery_loop(loop_cancel, state, std::convert::identity, move |_, _, _, recovery_cancel| {
                 started_tx
                     .take()
                     .expect("recovery should start only once")
@@ -4651,7 +4669,7 @@ mod tests {
         create_test_bucket(&ecstore, &bucket).await;
         let (_backend, identity_hex) = register_recovery_mock_tier(&ecstore).await;
         seed_recoverable_free_version(&disk_paths, &bucket, &local_object, None, Some(identity_hex)).await;
-        let page = list_tier_free_versions(Arc::clone(&ecstore), 1, None, None, CancellationToken::new())
+        let page = list_tier_free_versions(Arc::clone(&ecstore), 1, RecoveryScan::Normal, None, None, CancellationToken::new())
             .await
             .expect("seeded free version should be listed");
         let oi = page
@@ -4700,7 +4718,7 @@ mod tests {
         create_test_bucket(&ecstore, &bucket).await;
         let (remote_backend, identity_hex) = register_recovery_mock_tier(&ecstore).await;
         seed_recoverable_free_version(&disk_paths, &bucket, object, None, Some(identity_hex)).await;
-        let page = list_tier_free_versions(Arc::clone(&ecstore), 1, None, None, CancellationToken::new())
+        let page = list_tier_free_versions(Arc::clone(&ecstore), 1, RecoveryScan::Normal, None, None, CancellationToken::new())
             .await
             .expect("seeded free version should be listed");
         let oi = page
@@ -4785,7 +4803,7 @@ mod tests {
         create_test_bucket(&ecstore, &bucket).await;
         let (_backend, identity_hex) = register_recovery_mock_tier(&ecstore).await;
         seed_recoverable_free_version(&disk_paths, &bucket, object, Some(retained_version), Some(identity_hex)).await;
-        let page = list_tier_free_versions(Arc::clone(&ecstore), 1, None, None, CancellationToken::new())
+        let page = list_tier_free_versions(Arc::clone(&ecstore), 1, RecoveryScan::Normal, None, None, CancellationToken::new())
             .await
             .expect("seeded free version should be listed");
         let oi = page
@@ -4847,7 +4865,7 @@ mod tests {
         create_test_bucket(&ecstore, &bucket).await;
         let (_backend, identity_hex) = register_recovery_mock_tier(&ecstore).await;
         seed_recoverable_free_version(&disk_paths, &bucket, object, None, Some(identity_hex)).await;
-        let page = list_tier_free_versions(Arc::clone(&ecstore), 1, None, None, CancellationToken::new())
+        let page = list_tier_free_versions(Arc::clone(&ecstore), 1, RecoveryScan::Normal, None, None, CancellationToken::new())
             .await
             .expect("seeded free version should be listed");
         let oi = page
@@ -6363,9 +6381,16 @@ mod tests {
         create_test_bucket(&ecstore, &bucket).await;
         seed_recoverable_free_version(&disk_paths, &bucket, object, None, None).await;
 
-        let first = recover_tier_free_versions_with_cancel(Arc::clone(&ecstore), 1, None, None, CancellationToken::new())
-            .await
-            .expect("queue failure should return retry markers");
+        let first = recover_tier_free_versions_with_cancel(
+            Arc::clone(&ecstore),
+            1,
+            RecoveryScan::Normal,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("queue failure should return retry markers");
         assert_eq!(first.scanned, 1);
         assert_eq!(first.enqueued, 0);
         assert_eq!(first.failed, 1);
@@ -6376,6 +6401,7 @@ mod tests {
         let retried = recover_tier_free_versions_with_cancel(
             Arc::clone(&ecstore),
             1,
+            RecoveryScan::Normal,
             first.next_bucket_marker,
             first.next_object_marker,
             CancellationToken::new(),
@@ -6415,7 +6441,7 @@ mod tests {
                 hook_cancel.cancel();
             }
         });
-        let err = recover_tier_free_versions_with_cancel(Arc::clone(&ecstore), 2, None, None, cancel)
+        let err = recover_tier_free_versions_with_cancel(Arc::clone(&ecstore), 2, RecoveryScan::Normal, None, None, cancel)
             .await
             .expect_err("cancellation after the first enqueue should stop the recovery page");
 
@@ -6445,7 +6471,7 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
 
-        let err = recover_tier_free_versions_with_cancel(ecstore, 1, None, None, cancel)
+        let err = recover_tier_free_versions_with_cancel(ecstore, 1, RecoveryScan::Normal, None, None, cancel)
             .await
             .expect_err("cancelled recovery should stop before walking buckets");
 
@@ -6463,7 +6489,8 @@ mod tests {
         let _list_wait = set_recovery_bucket_list_wait_hook(Arc::clone(&list_started));
         let cancel = CancellationToken::new();
         let list_cancel = cancel.clone();
-        let recovery = tokio::spawn(async move { list_tier_free_versions(ecstore, 1, None, None, list_cancel).await });
+        let recovery =
+            tokio::spawn(async move { list_tier_free_versions(ecstore, 1, RecoveryScan::Normal, None, None, list_cancel).await });
 
         list_started.notified().await;
         cancel.cancel();
@@ -6490,9 +6517,16 @@ mod tests {
             seed_recoverable_free_version(&disk_paths, &bucket, object, None, None).await;
         }
 
-        let page = list_tier_free_versions(Arc::clone(&ecstore), objects.len(), None, None, CancellationToken::new())
-            .await
-            .expect("an exactly full final page should be listed");
+        let page = list_tier_free_versions(
+            Arc::clone(&ecstore),
+            objects.len(),
+            RecoveryScan::Normal,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("an exactly full final page should be listed");
 
         assert_eq!(page.items.len(), objects.len());
         assert!(!page.truncated);
@@ -6520,7 +6554,7 @@ mod tests {
                 .then(|| RecoveryWalkTestAction::SendItemsThenError(Vec::new(), crate::error::Error::DiskNotFound))
         });
 
-        let err = list_tier_free_versions(Arc::clone(&ecstore), 1, None, None, CancellationToken::new())
+        let err = list_tier_free_versions(Arc::clone(&ecstore), 1, RecoveryScan::Normal, None, None, CancellationToken::new())
             .await
             .expect_err("walk errors must not become a partial successful page");
         assert!(matches!(err, crate::error::Error::DiskNotFound));
@@ -6564,7 +6598,7 @@ mod tests {
             })
         });
 
-        let err = list_tier_free_versions(Arc::clone(&ecstore), 1, None, None, CancellationToken::new())
+        let err = list_tier_free_versions(Arc::clone(&ecstore), 1, RecoveryScan::Normal, None, None, CancellationToken::new())
             .await
             .expect_err("errors queued after pagination truncation must still propagate");
         assert!(matches!(err, crate::error::Error::FaultyDisk));
@@ -6587,7 +6621,7 @@ mod tests {
                 .then(|| RecoveryWalkTestAction::ReturnError(crate::error::Error::FaultyDisk))
         });
 
-        let err = list_tier_free_versions(Arc::clone(&ecstore), 1, None, None, CancellationToken::new())
+        let err = list_tier_free_versions(Arc::clone(&ecstore), 1, RecoveryScan::Normal, None, None, CancellationToken::new())
             .await
             .expect_err("walk task errors must not become a partial successful page");
         assert!(matches!(err, crate::error::Error::FaultyDisk));
@@ -6614,7 +6648,10 @@ mod tests {
         let cancel = CancellationToken::new();
         let list_cancel = cancel.clone();
         let list_store = Arc::clone(&ecstore);
-        let recovery = tokio::spawn(async move { list_tier_free_versions(list_store, 1, None, None, list_cancel).await });
+        let recovery =
+            tokio::spawn(
+                async move { list_tier_free_versions(list_store, 1, RecoveryScan::Normal, None, None, list_cancel).await },
+            );
 
         walk_started.notified().await;
         cancel.cancel();
@@ -6650,7 +6687,10 @@ mod tests {
         let cancel = CancellationToken::new();
         let list_cancel = cancel.clone();
         let list_store = Arc::clone(&ecstore);
-        let recovery = tokio::spawn(async move { list_tier_free_versions(list_store, 1, None, None, list_cancel).await });
+        let recovery =
+            tokio::spawn(
+                async move { list_tier_free_versions(list_store, 1, RecoveryScan::Normal, None, None, list_cancel).await },
+            );
 
         walk_started.notified().await;
         cancel.cancel();
@@ -6705,8 +6745,9 @@ mod tests {
             })
         });
         let list_store = Arc::clone(&ecstore);
-        let recovery =
-            tokio::spawn(async move { list_tier_free_versions(list_store, 1, None, None, CancellationToken::new()).await });
+        let recovery = tokio::spawn(async move {
+            list_tier_free_versions(list_store, 1, RecoveryScan::Normal, None, None, CancellationToken::new()).await
+        });
 
         walk_started.notified().await;
         let err = tokio::time::timeout(StdDuration::from_secs(2), recovery)
@@ -6741,7 +6782,10 @@ mod tests {
         let cancel = CancellationToken::new();
         let list_cancel = cancel.clone();
         let list_store = Arc::clone(&ecstore);
-        let recovery = tokio::spawn(async move { list_tier_free_versions(list_store, 1, None, None, list_cancel).await });
+        let recovery =
+            tokio::spawn(
+                async move { list_tier_free_versions(list_store, 1, RecoveryScan::Normal, None, None, list_cancel).await },
+            );
 
         walk_started.notified().await;
         cancel.cancel();
@@ -6781,6 +6825,7 @@ mod tests {
         let page = list_tier_free_versions(
             Arc::clone(&ecstore),
             1,
+            RecoveryScan::Normal,
             Some(deleted_marker),
             Some("z-stale-object-marker".to_string()),
             CancellationToken::new(),
@@ -6818,9 +6863,10 @@ mod tests {
             seed_recoverable_free_version(&disk_paths, bucket, object, None, None).await;
         }
 
-        let first_page = list_tier_free_versions(Arc::clone(&ecstore), 1, None, None, CancellationToken::new())
-            .await
-            .expect("first recovery page should be listed");
+        let first_page =
+            list_tier_free_versions(Arc::clone(&ecstore), 1, RecoveryScan::Normal, None, None, CancellationToken::new())
+                .await
+                .expect("first recovery page should be listed");
         assert_eq!(first_page.items.len(), 1);
         assert_eq!(first_page.items[0].bucket, first_bucket);
         assert!(first_page.truncated);
@@ -6831,6 +6877,7 @@ mod tests {
         let second_page = list_tier_free_versions(
             Arc::clone(&ecstore),
             1,
+            RecoveryScan::Normal,
             first_page.next_bucket_marker,
             first_page.next_object_marker,
             CancellationToken::new(),
